@@ -1,0 +1,421 @@
+/// Decodes TOON into JSON values, one line at a time.
+namespace toon
+
+@derive(Eq, Show)
+pub struct Syntax { pub line: u64, pub message: str }
+
+@derive(Copy, Eq)
+priv enum LineKind {
+    /// `- ...`
+    Item
+    /// Holds a colon outside quotes.
+    Field
+    /// Anything else: a value, or a table row.
+    Bare
+}
+
+@derive(Copy)
+priv struct Line {
+    kind: LineKind
+    number: u64
+    indent: u64
+    /// The text after the indentation and any `- `.
+    body: Span
+    /// The first colon outside quotes, or `body.to`.
+    colon: u64
+    /// How many blank lines came before this one.
+    blanks: u64
+}
+
+/// `key[count<delimiter>]{fields}: values`
+priv struct Header {
+    key: Span
+    count: u64
+    delimiter: u8
+    fields: Option<Span>
+    values: Span
+    line: u64
+}
+
+priv struct Parser {
+    text: view str
+    src: [u8]
+    lines: Vec<Line>
+    at: u64
+    options: DecodeOptions
+}
+
+pub fn decode(text: str, options: DecodeOptions = DecodeOptions {}) -> std.json.Value fails { Syntax } {
+    let src: [u8] = text
+    let p = Parser { text, src, lines: scan(src, options)?, at: 0, options }
+    p.document()?
+}
+
+priv fn scan(src: [u8], options: DecodeOptions) -> Vec<Line> fails { Syntax } {
+    let lines: Vec<Line> = []
+    let start: u64 = 0
+    let number: u64 = 0
+    let blanks: u64 = 0
+    while start < src.len() {
+        let newline = std.bytes.find_byte(src, start, src.len(), '\n')
+        number += 1
+        let from = start
+        while from < newline && src[from] == ' ' { from += 1 }
+        let indent = from - start
+        start = newline + 1
+        let end = line_end(src, from, newline)
+        let visible = trim(src, Span { from, to: end })
+        if visible.len() == 0 {
+            blanks += 1
+            continue
+        }
+        if options.strict { check_indent(src[from], indent, options.indent, number)? }
+
+        let body = Span { from, to: end }
+        let is_item = src[from] == '-' && (visible.len() == 1 || src[from + 1] == ' ')
+        if is_item { body.from += 1 }
+        let colon = find_unquoted(src, body, ':')
+        let kind: LineKind = if is_item { .Item } else if colon < end { .Field } else { .Bare }
+        lines.push(Line { kind, number, indent, body, colon, blanks })
+    }
+    lines
+}
+
+/// Where the text between `from` and `newline` ends. A tab stays: it can delimit an empty last cell.
+priv fn line_end(src: [u8], from: u64, newline: u64) -> u64 {
+    let end = newline
+    while end > from && (src[end - 1] == ' ' || src[end - 1] == '\r') { end -= 1 }
+    end
+}
+
+priv fn check_indent(first: u8, indent: u64, step: u64, line: u64) fails { Syntax } {
+    if first == '\t' { fail Syntax { line, message: "tabs are not allowed in indentation" } }
+    if step > 0 && indent % step != 0 {
+        fail Syntax { line, message: "indentation must be a multiple of $step spaces, but is $indent" }
+    }
+}
+
+priv fn Parser.peek(p: Parser) -> Option<Line> {
+    if p.at < p.lines.len() { .Some(p.lines[p.at]) } else { .None }
+}
+
+/// The next line when it is indented deeper than `parent`.
+priv fn Parser.peek_child(p: Parser, parent: u64) -> Option<Line> {
+    if p.peek() is .Some(line) && line.indent > parent { .Some(line) } else { .None }
+}
+
+priv fn Parser.document(mut p: Parser) -> std.json.Value fails { Syntax } {
+    let .Some(first) = p.peek() else { return Fields.new().finish(p.options, 0)? }
+    if first.kind is .Bare && p.lines.len() == 1 {
+        return p.scalar(trim(p.src, first.body), first.number)?
+    }
+    let value = p.block(first)?
+    if p.options.strict && p.peek() is .Some(line) {
+        fail Syntax { line: line.number, message: "unexpected content after the document's value" }
+    }
+    value
+}
+
+/// The array or object whose first line is `first`.
+priv fn Parser.block(mut p: Parser, first: Line) -> std.json.Value fails { Syntax } {
+    if first.kind is .Item { return p.items(first.indent)?.finish() }
+    if p.header(first) is .Some(h) && h.key.len() == 0 {
+        p.at += 1
+        return p.array(h, first.indent)?
+    }
+    let fields = Fields.new()
+    p.object(first.indent, mut fields)?
+    fields.finish(p.options, first.number)?
+}
+
+priv fn Parser.object(mut p: Parser, indent: u64, mut fields: Fields) fails { Syntax } {
+    while p.peek() is .Some(line) && line.indent == indent && line.kind != .Item {
+        if line.kind is .Bare { fail Syntax { line: line.number, message: "missing colon after key" } }
+        p.field(line, indent, mut fields)?
+    }
+}
+
+/// Reads the field that starts in `line`; its children are indented deeper than `indent`.
+priv fn Parser.field(mut p: Parser, line: Line, indent: u64, mut fields: Fields) fails { Syntax } {
+    p.at += 1
+    if p.header(line) is .Some(h) {
+        if h.key.len() == 0 { fail Syntax { line: line.number, message: "an array inside an object needs a key" } }
+        let key = p.key(h.key, line.number)?
+        fields.push(move key, p.is_quoted(h.key), p.array(h, indent)?)
+        return
+    }
+    let name = trim(p.src, Span { from: line.body.from, to: line.colon })
+    let key = p.key(name, line.number)?
+    let rest = trim(p.src, Span { from: line.colon + 1, to: line.body.to })
+    let value = if rest.len() > 0 { p.scalar(rest, line.number)? } else { p.child(indent)? }
+    fields.push(move key, p.is_quoted(name), move value)
+}
+
+/// The block nested under a line at `parent`, or an empty object when there is none.
+priv fn Parser.child(mut p: Parser, parent: u64) -> std.json.Value fails { Syntax } {
+    let .Some(line) = p.peek_child(parent) else { return Fields.new().finish(p.options, 0)? }
+    p.block(line)?
+}
+
+priv fn Parser.array(mut p: Parser, h: Header, parent: u64) -> std.json.Value fails { Syntax } {
+    let inline = trim(p.src, h.values).len() > 0
+    if h.fields is .Some(names) {
+        if inline { fail Syntax { line: h.line, message: "table rows belong on the lines after the header" } }
+        return p.table(h, names, parent)?
+    }
+    let list = if inline {
+        p.cells(h.values, h.delimiter, h.line)?
+    } else if p.peek_child(parent) is .Some(line) && line.kind is .Item {
+        p.items(line.indent)?
+    } else {
+        List.new()
+    }
+    if list.len() != h.count {
+        fail Syntax { line: h.line, message: "expected ${h.count} array items, but got ${list.len()}" }
+    }
+    list.finish()
+}
+
+priv fn Parser.cells(p: Parser, row: Span, delimiter: u8, line: u64) -> List fails { Syntax } {
+    let list = List.new()
+    let from = row.from
+    loop {
+        let end = find_unquoted(p.src, Span { from, to: row.to }, delimiter)
+        list.push(p.scalar(trim(p.src, Span { from, to: end }), line)?)
+        if end == row.to { break }
+        from = end + 1
+    }
+    list
+}
+
+priv fn Parser.items(mut p: Parser, indent: u64) -> List fails { Syntax } {
+    let list = List.new()
+    let first = p.at
+    let last = p.at
+    while p.peek() is .Some(line) && line.indent == indent && line.kind is .Item {
+        last = p.at
+        list.push(p.item(line)?)
+    }
+    p.check_blanks(first, last)?
+    list
+}
+
+/// Strict mode allows no blank line between the first and last line of an array.
+priv fn Parser.check_blanks(p: Parser, first: u64, last: u64) fails { Syntax } {
+    if !p.options.strict { return }
+    for i in first..last {
+        let next = p.lines[i + 1]
+        if next.blanks != p.lines[i].blanks {
+            fail Syntax { line: next.number - 1, message: "blank line inside an array" }
+        }
+    }
+}
+
+priv fn Parser.item(mut p: Parser, line: Line) -> std.json.Value fails { Syntax } {
+    let body = trim(p.src, line.body)
+    let header = p.header(line)
+    let keyless = header is .Some(h) && h.key.len() == 0
+    if line.colon < line.body.to && !keyless {
+        let indent = p.item_fields_indent(line.indent)
+        let fields = Fields.new()
+        p.field(line, indent, mut fields)?
+        p.object(indent, mut fields)?
+        return fields.finish(p.options, line.number)?
+    }
+    p.at += 1
+    if header is .Some(h) { return p.array(h, line.indent)? }
+    if body.len() == 0 { return p.child(line.indent)? }
+    p.scalar(body, line.number)?
+}
+
+/// Where the fields after an item's first field sit: one level in, or less when non-strict input
+/// indents them less.
+priv fn Parser.item_fields_indent(p: Parser, item: u64) -> u64 {
+    let indent = item + std.num.max<u64>(p.options.indent, 1)
+    if p.options.strict { return indent }
+    let i = p.at + 1
+    while i < p.lines.len() && p.lines[i].indent > item {
+        indent = std.num.min(indent, p.lines[i].indent)
+        i += 1
+    }
+    indent
+}
+
+priv fn Parser.table(mut p: Parser, h: Header, names: Span, parent: u64) -> std.json.Value fails { Syntax } {
+    let columns = p.columns(h, names)?
+    let rows = List.new()
+    let first = p.at
+    if p.peek_child(parent) is .Some(top) {
+        while p.peek() is .Some(line) && line.indent == top.indent && p.is_row(line, h.delimiter) {
+            p.at += 1
+            let cells = p.cells(line.body, h.delimiter, line.number)?
+            if cells.len() != columns.len() {
+                fail Syntax {
+                    line: line.number,
+                    message: "expected ${columns.len()} values in the row, but got ${cells.len()}",
+                }
+            }
+            rows.push(columns.row(move cells, p.options, line.number)?)
+        }
+    }
+    if rows.len() != h.count {
+        fail Syntax { line: h.line, message: "expected ${h.count} table rows, but got ${rows.len()}" }
+    }
+    if rows.len() > 0 { p.check_blanks(first, p.at - 1)? }
+    rows.finish()
+}
+
+/// A line whose first colon comes before any delimiter is a field, not a row.
+priv fn Parser.is_row(p: Parser, line: Line, delimiter: u8) -> bool {
+    match line.kind {
+        .Item => false,
+        .Bare => true,
+        .Field => find_unquoted(p.src, Span { from: line.body.from, to: line.colon }, delimiter) < line.colon,
+    }
+}
+
+priv fn Parser.columns(p: Parser, h: Header, names: Span) -> Columns fails { Syntax } {
+    let columns = Columns { keys: [], quoted: [] }
+    let from = names.from
+    loop {
+        let end = find_unquoted(p.src, Span { from, to: names.to }, h.delimiter)
+        let name = trim(p.src, Span { from, to: end })
+        let quoted = p.is_quoted(name)
+        if p.options.strict && !quoted && holds_delimiter(p.src[name.from..name.to]) {
+            fail Syntax { line: h.line, message: "the field list uses another delimiter than the brackets" }
+        }
+        columns.keys.push(p.key(name, h.line)?)
+        columns.quoted.push(quoted)
+        if end == names.to { break }
+        from = end + 1
+    }
+    columns
+}
+
+priv fn holds_delimiter(name: [u8]) -> bool {
+    for b in name {
+        if b == ',' || b == '|' || b == '\t' { return true }
+    }
+    false
+}
+
+/// The array header in `line`, or `.None` when its text before the colon is an ordinary key.
+priv fn Parser.header(p: Parser, line: Line) -> Option<Header> {
+    let src = p.src
+    let head = trim(src, Span { from: line.body.from, to: line.colon })
+    if line.colon == line.body.to || head.len() == 0 { return .None }
+    if src[head.to - 1] != ']' && src[head.to - 1] != '}' { return .None }
+    let open = find_unquoted(src, head, '[')
+    if open == head.to { return .None }
+
+    let at = open + 1
+    let digits = at
+    while at < head.to && std.text.is_ascii_digit(src[at]) { at += 1 }
+    let .Some(count) = parse_count(src[digits..at]) else { return .None }
+    let delimiter: u8 = ','
+    if at < head.to && (src[at] == '\t' || src[at] == '|') {
+        delimiter = src[at]
+        at += 1
+    }
+    if at == head.to || src[at] != ']' { return .None }
+
+    let tail = trim(src, Span { from: at + 1, to: head.to })
+    let fields: Option<Span> = .None
+    if tail.len() > 0 {
+        if src[tail.from] != '{' || find_unquoted(src, tail, '}') != tail.to - 1 { return .None }
+        fields = .Some(Span { from: tail.from + 1, to: tail.to - 1 })
+    }
+    .Some(Header {
+        key: trim(src, Span { from: head.from, to: open }),
+        count,
+        delimiter,
+        fields,
+        values: Span { from: line.colon + 1, to: line.body.to },
+        line: line.number,
+    })
+}
+
+priv fn parse_count(digits: [u8]) -> Option<u64> {
+    if digits.len() == 0 || digits.len() > 19 { return .None }
+    let n: u64 = 0
+    for d in digits { n = n * 10 + (d - '0').to_u64() }
+    .Some(n)
+}
+
+priv fn Parser.is_quoted(p: Parser, token: Span) -> bool { token.len() > 0 && p.src[token.from] == '"' }
+
+priv fn Parser.key(p: Parser, token: Span, line: u64) -> str fails { Syntax } {
+    if p.is_quoted(token) { unquote(p.text, p.src, token, line)? } else { p.text[token.from..token.to].clone() }
+}
+
+priv fn Parser.scalar(p: Parser, token: Span, line: u64) -> std.json.Value fails { Syntax } {
+    if p.is_quoted(token) { return .Str { value: unquote(p.text, p.src, token, line)? } }
+    let t: [u8] = p.src[token.from..token.to]
+    if t.eq("true") { return .Bool { value: true } }
+    if t.eq("false") { return .Bool { value: false } }
+    if t.eq("null") { return .Null }
+    let text = p.text[token.from..token.to].clone()
+    if read_number(text) is .Some(number) { return .Number { value: std.json.Number { text: number } } }
+    .Str { value: move text }
+}
+
+/// The JSON spelling of a TOON number. Leading zeros make a string, and so does a number past `f64`.
+priv fn read_number(text: str) -> Option<str> {
+    let t: [u8] = text
+    if t.len() == 0 { return .None }
+    let from: u64 = if t[0] == '-' || t[0] == '+' { 1 } else { 0 }
+    if from == t.len() || (!std.text.is_ascii_digit(t[from]) && t[from] != '.') { return .None }
+    if t[from] == '0' && from + 1 < t.len() && std.text.is_ascii_digit(t[from + 1]) { return .None }
+    if t[0] != '+' && fits_integer(text) { return .Some(if text == "-0" { "0" } else { text.clone() }) }
+    let x = std.num.parse_f64(text) ?? (1.0 / 0.0)
+    if !std.f64.is_finite(x) { return .None }
+    if x == 0.0 { return .Some("0") }
+    let spelled = std.json.encode(x)
+    .Some(spelled.strip_suffix(".0") ?? spelled)
+}
+
+priv fn unquote(text: str, src: [u8], token: Span, line: u64) -> str fails { Syntax } {
+    let .Some(last) = closing_quote(src, token) else {
+        fail Syntax { line, message: "unterminated string: missing closing quote" }
+    }
+    if last + 1 != token.to { fail Syntax { line, message: "unexpected text after the closing quote" } }
+    let from = token.from + 1
+    let escape = std.bytes.find_byte(src, from, last, '\\')
+    if escape == last { return text[from..last].clone() }
+
+    let out = std.bytes.Bytes.with_capacity(last - from)
+    while escape < last {
+        out.push_bytes(src[from..escape])
+        from = escape + 2
+        let c = src[escape + 1]
+        if c == 'n' { out.push_byte('\n') }
+        else if c == 't' { out.push_byte('\t') }
+        else if c == 'r' { out.push_byte('\r') }
+        else if c == 'b' { out.push_byte(8) }
+        else if c == 'f' { out.push_byte(12) }
+        else if c == '"' || c == '\\' || c == '/' { out.push_byte(c) }
+        else if c == 'u' {
+            let .Some(scalar) = read_scalar(src, from, last) else {
+                fail Syntax { line, message: "invalid \\u escape" }
+            }
+            out.push_scalar(scalar)
+            from += 4
+        } else {
+            fail Syntax { line, message: "invalid escape sequence" }
+        }
+        escape = std.bytes.find_byte(src, from, last, '\\')
+    }
+    out.push_bytes(src[from..last])
+    out.to_str() catch { std.Malformed { .. } => fail Syntax { line, message: "invalid text in a string" } }
+}
+
+priv fn read_scalar(src: [u8], from: u64, to: u64) -> Option<u32> {
+    if to - from < 4 { return .None }
+    let code: u32 = 0
+    for i in from..(from + 4) {
+        let b = std.text.ascii_lower(src[i])
+        let digit: u8 = if std.text.is_ascii_digit(b) { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return .None }
+        code = code * 16 + digit.to_u32()
+    }
+    if code >= 0xd800 && code < 0xe000 { .None } else { .Some(code) }
+}

@@ -1,0 +1,37 @@
+/// JSON on the other side of the conversion.
+namespace toon
+
+/// Parses JSON, keeping only the last value of a repeated key.
+pub fn parse_json(text: str) -> std.json.Value fails { std.json.Bad } {
+    let value = std.json.Value.parse(text)?
+    if repeats_a_key(value) { without_repeats(value) } else { value }
+}
+
+priv fn repeats_a_key(value: std.json.Value) -> bool {
+    match value {
+        .List { items } => any_repeats_a_key(items)
+        .Object { keys, values } => has_repeat(keys) || any_repeats_a_key(values)
+        _ => false
+    }
+}
+
+priv fn any_repeats_a_key(values: buf<std.json.Value>) -> bool {
+    for i in 0..values.len() {
+        if repeats_a_key(values.get(i)) { return true }
+    }
+    false
+}
+
+priv fn without_repeats(value: std.json.Value) -> std.json.Value {
+    match value {
+        .List { items } => .List { items: each_without_repeats(items) }
+        .Object { keys, values } => collapse_repeats(keys.clone(), each_without_repeats(values))
+        _ => value.clone()
+    }
+}
+
+priv fn each_without_repeats(values: buf<std.json.Value>) -> buf<std.json.Value> {
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..values.len() { out.push(without_repeats(values.get(i))) }
+    out
+}

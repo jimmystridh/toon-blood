@@ -1,0 +1,144 @@
+/// Builds JSON values, collapsing repeated keys and expanding dotted ones.
+namespace toon
+
+pub struct List { values: buf<std.json.Value> }
+
+pub fn List.new() -> List { List { values: std.buf.new<std.json.Value>() } }
+
+pub fn List.len(l: List) -> u64 { l.values.len() }
+
+pub fn List.push(mut l: List, move v: std.json.Value) { l.values.push(move v) }
+
+pub fn List.finish(move l: List) -> std.json.Value { .List { items: move l.values } }
+
+pub struct Fields {
+    keys: buf<str>
+    values: buf<std.json.Value>
+    /// Whether some bare key holds a dot, so path expansion has work to do.
+    dotted: bool
+    quoted: Vec<bool>
+}
+
+pub fn Fields.new() -> Fields {
+    Fields { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>(), dotted: false, quoted: [] }
+}
+
+pub fn Fields.push(mut f: Fields, move key: str, quoted: bool, move value: std.json.Value) {
+    if !quoted && key.contains(".") { f.dotted = true }
+    f.keys.push(move key)
+    f.values.push(move value)
+    f.quoted.push(quoted)
+}
+
+pub fn Fields.finish(move f: Fields, options: DecodeOptions, line: u64) -> std.json.Value fails { Syntax } {
+    if options.expand_paths { return expand(move f, options.strict, line)? }
+    collapse_repeats(move f.keys, move f.values)
+}
+
+/// A repeated key keeps its first position and its last value, as in `serde_json`.
+priv fn collapse_repeats(move keys: buf<str>, move values: buf<std.json.Value>) -> std.json.Value {
+    if !has_repeat(keys) { return .Object { keys: move keys, values: move values } }
+    let positions: Map<str, u64> = Map.new()
+    let out_keys = std.buf.new<str>()
+    let out_values = std.buf.new<std.json.Value>()
+    for i in 0..keys.len() {
+        if positions.lookup(keys.get(i)) is .Some(at) {
+            out_values.set(at, values.get(i).clone())
+        } else {
+            positions.insert(keys.get(i).clone(), out_keys.len())
+            out_keys.push(keys.get(i).clone())
+            out_values.push(values.get(i).clone())
+        }
+    }
+    .Object { keys: move out_keys, values: move out_values }
+}
+
+priv const PAIRWISE_LIMIT: u64 = 12
+
+priv fn has_repeat(keys: buf<str>) -> bool {
+    if keys.len() > PAIRWISE_LIMIT {
+        let seen: Set<str> = Set.new()
+        for i in 0..keys.len() {
+            if !seen.insert(keys.get(i).clone()) { return true }
+        }
+        return false
+    }
+    for i in 1..keys.len() {
+        for j in 0..i {
+            if keys.get(i) == keys.get(j) { return true }
+        }
+    }
+    false
+}
+
+pub struct Columns { keys: Vec<str>, quoted: Vec<bool> }
+
+pub fn Columns.len(c: Columns) -> u64 { c.keys.len() }
+
+pub fn Columns.row(c: Columns, move cells: List, options: DecodeOptions, line: u64) -> std.json.Value fails { Syntax } {
+    let f = Fields { keys: std.buf.new<str>(), values: move cells.values, dotted: false, quoted: c.quoted.clone() }
+    for key in c.keys { f.keys.push(key.clone()) }
+    f.finish(options, line)?
+}
+
+priv fn expand(move f: Fields, strict: bool, line: u64) -> std.json.Value fails { Syntax } {
+    let root = Node.new()
+    for i in 0..f.keys.len() {
+        let key = f.keys.get(i)
+        let path: Vec<str> = if !f.quoted[i] && is_path(key) { key.split(".") } else { [key.clone()] }
+        root.merge(path, 0, f.values.get(i), strict, line)?
+    }
+    root.finish()
+}
+
+priv fn is_path(key: str) -> bool {
+    for part in key.split(".") {
+        if !is_segment(part) { return false }
+    }
+    true
+}
+
+priv struct Node { keys: buf<str>, values: buf<std.json.Value> }
+
+priv fn Node.new() -> Node { Node { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+
+priv fn Node.finish(move n: Node) -> std.json.Value { .Object { keys: move n.keys, values: move n.values } }
+
+priv fn Node.find(n: Node, key: str) -> Option<u64> {
+    for i in 0..n.keys.len() {
+        if n.keys.get(i) == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Puts `value` at `path[depth..]`, merging objects and refusing other overlaps in strict mode.
+priv fn Node.merge(
+    mut n: Node, path: Vec<str>, depth: u64, value: std.json.Value, strict: bool, line: u64,
+) fails { Syntax } {
+    let key = path[depth]
+    let is_leaf = depth + 1 == path.len()
+    let .Some(at) = n.find(key) else {
+        let placed = if is_leaf { value.clone() } else {
+            let inner = Node.new()
+            inner.merge(path, depth + 1, value, strict, line)?
+            inner.finish()
+        }
+        n.keys.push(key.clone())
+        n.values.push(move placed)
+        return
+    }
+    if n.values.get(at) is .Object { keys, values } && (!is_leaf || value.is_object()) {
+        let inner = Node { keys: keys.clone(), values: values.clone() }
+        if value is .Object { keys: more, values: added } && is_leaf {
+            for i in 0..more.len() { inner.merge([more.get(i).clone()], 0, added.get(i), strict, line)? }
+        } else {
+            inner.merge(path, depth + 1, value, strict, line)?
+        }
+        n.values.set(at, inner.finish())
+        return
+    }
+    if strict { fail Syntax { line, message: "expansion conflict at path '$key'" } }
+    let replacement = Node.new()
+    replacement.merge(path, depth, value, strict, line)?
+    n.values.set(at, replacement.values.get(0).clone())
+}

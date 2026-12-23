@@ -1,0 +1,63 @@
+/// Token rules shared by the encoder and the decoder (spec section 7).
+namespace toon
+
+@derive(Copy, Eq)
+pub struct Span { from: u64, to: u64 }
+
+pub fn Span.len(s: Span) -> u64 { s.to - s.from }
+
+priv fn is_pad(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn trim(src: [u8], s: Span) -> Span {
+    let from = s.from
+    let to = s.to
+    while from < to && is_pad(src[from]) { from += 1 }
+    while to > from && is_pad(src[to - 1]) { to -= 1 }
+    Span { from, to }
+}
+
+/// The first `wanted` byte outside double quotes, or `s.to`.
+priv fn find_unquoted(src: [u8], s: Span, wanted: u8) -> u64 {
+    let at = s.from
+    while at < s.to {
+        at = std.bytes.find_byte2(src, at, s.to, '"', wanted)
+        if at == s.to || src[at] == wanted { return at }
+        let .Some(closing) = closing_quote(src, Span { from: at, to: s.to }) else { return s.to }
+        at = closing + 1
+    }
+    s.to
+}
+
+/// Where the string that opens at `s.from` closes.
+priv fn closing_quote(src: [u8], s: Span) -> Option<u64> {
+    let at = s.from + 1
+    while at < s.to {
+        at = std.bytes.find_byte2(src, at, s.to, '"', '\\')
+        if at == s.to { return .None }
+        if src[at] == '"' { return .Some(at) }
+        at += 2
+    }
+    .None
+}
+
+/// Whether `key` may be written bare: a letter or `_`, then letters, digits, `_` or `.`.
+priv fn is_bare_key(key: [u8]) -> bool {
+    if key.len() == 0 || !is_segment_start(key[0]) { return false }
+    for i in 1..key.len() {
+        if !is_segment_byte(key[i]) && key[i] != '.' { return false }
+    }
+    true
+}
+
+/// Whether `key` is one identifier that key folding and path expansion may join or split.
+priv fn is_segment(key: [u8]) -> bool {
+    if key.len() == 0 || !is_segment_start(key[0]) { return false }
+    for i in 1..key.len() {
+        if !is_segment_byte(key[i]) { return false }
+    }
+    true
+}
+
+priv fn is_segment_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' }
+
+priv fn is_segment_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }

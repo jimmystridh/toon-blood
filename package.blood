@@ -1,0 +1,6 @@
+/// TOON encoder and decoder with a JSON command line, ported from `toon-rs`.
+Package {
+    name: "toon"
+    version: "0.1.0"
+    entry: "toon.main"
+}

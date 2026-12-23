@@ -1,0 +1,24 @@
+namespace toon
+
+test "plain decimals drop exponents, trailing zeros and negative zero" {
+    assert plain_decimal("1.5e-7") == "0.00000015"
+    assert plain_decimal("1e+20") == "100000000000000000000"
+    assert plain_decimal("-1.2345e2") == "-123.45"
+    assert plain_decimal("100.0") == "100"
+    assert plain_decimal("1.5000") == "1.5"
+    assert plain_decimal("-0.0") == "0"
+    assert plain_decimal("0.00012") == "0.00012"
+}
+
+test "integers that fit 64 bits stay exact" {
+    assert canonical_number("18446744073709551615")? == "18446744073709551615"
+    assert canonical_number("-9223372036854775808")? == "-9223372036854775808"
+    assert canonical_number("-0")? == "0"
+    assert canonical_number("1e6")? == "1000000"
+    assert canonical_number("18446744073709551616")? == "18446744073709552000"
+}
+
+test "numbers past f64 are refused" {
+    let refused = try { canonical_number("1e999")?; false } catch { NumberRange { .. } => true }
+    assert refused
+}

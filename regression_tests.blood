@@ -1,0 +1,74 @@
+/// Documents that `toon-rs` before 3.1 corrupted or refused, and other cases the specification's fixtures miss.
+namespace toon
+
+priv fn to_json(toon: str) -> str fails { Syntax } { std.json.encode(decode(toon)?) }
+
+priv fn to_toon(json: str) -> str fails { std.json.Bad, NumberRange } { encode(parse_json(json)?)? }
+
+priv fn is_refused(toon: str) -> bool { try { decode(toon)?; false } catch { Syntax { .. } => true } }
+
+test "documents survive a round trip" {
+    let documents = [
+        r#"{"a.b-c":1}"#, r#"[{"items":[]},{"x":1}]"#, r#"[{"a":{},"b":1}]"#, r#"{"a":{},"b":1}"#,
+        r#"[{"a":"x|y"}]"#, r#""@foo""#, r#"[{}]"#, r#"[[],[[]]]"#, r#"{"":""}"#, r#"{"a":[{"b":[{"c":1}],"d":2}]}"#,
+        r#"[18446744073709551615,-9223372036854775808]"#, r#"["- a","[1]: x","a: b"," pad ","05","nan",""]"#,
+    ]
+    for json in documents { assert to_json(to_toon(json)?)? == json }
+}
+
+test "numbers are written without an exponent" {
+    assert to_toon("[1e20,1e-7,1.0,-0.0]")? == "[4]: 100000000000000000000,0.0000001,1,0"
+    assert to_json("v: 100000000000000000000")? == r#"{"v":1e+20}"#
+}
+
+test "a number past f64 stays a string" { assert to_json("v: 1e999")? == r#"{"v":"1e999"}"# }
+
+test "a row may hold a colon after its first delimiter" {
+    assert to_json("[1]{id,url}:\n  1,http://x")? == r#"[{"id":1,"url":"http://x"}]"#
+}
+
+test "spaces around tokens are ignored" {
+    assert to_json("b: \"x\" ")? == r#"{"b":"x"}"#
+    assert to_json("b:   \na: 1")? == r#"{"b":{},"a":1}"#
+}
+
+test "spaces around a lone value are ignored" {
+    assert to_json("\"x\" ")? == r#""x""#
+    assert to_json("05\t")? == r#""05""#
+    assert to_json("42 \n")? == "42"
+}
+
+test "Windows line endings decode like any other" {
+    assert to_json("a: 1\r\nb: \"x\"\r\n\r\nc:\r\n  d: y\r\n")? == r#"{"a":1,"b":"x","c":{"d":"y"}}"#
+    assert to_json("[2]{id,name}:\r\n  1,a\r\n  2,\"b\"\r\n")? == r#"[{"id":1,"name":"a"},{"id":2,"name":"b"}]"#
+    assert to_json("[4]:\r\n  - 1\r\n  -\r\n  - k: v\r\n  - [2]: 3,4\r\n")? == r#"[1,{},{"k":"v"},[3,4]]"#
+    assert to_json("true\r\n")? == "true"
+    assert is_refused("[2]:\r\n  - 1\r\n\r\n  - 2")
+}
+
+test "a carriage return inside a string survives a round trip" {
+    let json = r#"{"a":"x\r","b":["\r","y\r\n"]}"#
+    assert to_json(to_toon(json)?)? == json
+}
+
+test "a tab-delimited line keeps its empty last cell" {
+    assert to_json("[2\t]: a\t")? == r#"["a",""]"#
+    assert to_json("[2\t]: a\t\r\n")? == r#"["a",""]"#
+}
+
+test "a blank line may follow a header but not split an array" {
+    assert to_json("[1]:\n\n  - 1")? == "[1]"
+    assert is_refused("[2]:\n  - 1\n\n  - 2")
+}
+
+test "a repeated key keeps its last value" {
+    assert to_json("a: 1\nb: 2\na: 3")? == r#"{"a":3,"b":2}"#
+    assert to_toon(r#"{"a":1,"b":2,"a":3}"#)? == "a: 3\nb: 2"
+}
+
+test "malformed documents are refused" {
+    let documents = [
+        "\"42\\\"", "\"", "a: \"x\" y", "[2]: 1", "[1]:\n  - [3]: 1,2", "[1]: a\nb: 2", "a: \"\\q\"", "a: \"\\ud800\"", "a\nb: 1",
+    ]
+    for toon in documents { assert is_refused(toon) }
+}

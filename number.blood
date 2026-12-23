@@ -1,0 +1,87 @@
+/// Canonical TOON numbers: no exponent, no trailing fraction zeros, no negative zero (spec section 2).
+namespace toon
+
+/// A JSON number too large for `f64`.
+@derive(Eq, Show)
+pub struct NumberRange { text: str }
+
+/// The canonical form of a JSON number: exact for 64-bit integers, the nearest `f64` otherwise.
+pub fn canonical_number(text: str) -> str fails { NumberRange } {
+    if text == "-0" { return "0" }
+    if fits_integer(text) { return text.clone() }
+    let x = std.num.parse_f64(text) ?? (1.0 / 0.0)
+    if !std.f64.is_finite(x) { fail NumberRange { text: text.clone() } }
+    plain_decimal(std.json.encode(x))
+}
+
+fn fits_integer(text: str) -> bool {
+    let t: [u8] = text
+    let from: u64 = if t.len() > 0 && t[0] == '-' { 1 } else { 0 }
+    if !all_digits(t[from..]) { return false }
+    if t.len() - from <= 18 { return true }
+    if from == 1 {
+        try { std.num.parse_i64(text)?; true } catch { std.Malformed { .. } | std.Overflow { .. } => false }
+    } else {
+        try { std.num.parse_u64(text)?; true } catch { std.Malformed { .. } | std.Overflow { .. } => false }
+    }
+}
+
+priv fn all_digits(t: [u8]) -> bool {
+    if t.len() == 0 { return false }
+    for i in 0..t.len() {
+        if !std.text.is_ascii_digit(t[i]) { return false }
+    }
+    true
+}
+
+/// Rewrites a finite decimal such as `-1.50e-7` in canonical form.
+pub fn plain_decimal(text: str) -> str {
+    let t: [u8] = text
+    let negative = t.len() > 0 && t[0] == '-'
+    let digits = std.bytes.Bytes.with_capacity(24)
+    let point: i64 = 0
+    let in_fraction = false
+    let i: u64 = if negative { 1 } else { 0 }
+    while i < t.len() && t[i] != 'e' && t[i] != 'E' {
+        if t[i] == '.' {
+            in_fraction = true
+        } else {
+            digits.push_byte(t[i])
+            if !in_fraction { point += 1 }
+        }
+        i += 1
+    }
+    if i < t.len() { point += std.num.parse_i64(text[(i + 1)..]) ?? 0 }
+
+    let d: [u8] = digits.view_of()
+    let first: u64 = 0
+    while first < d.len() && d[first] == '0' {
+        first += 1
+        point -= 1
+    }
+    let last = d.len()
+    while last > first && d[last - 1] == '0' { last -= 1 }
+    if first == last { return "0" }
+
+    let out = std.bytes.Bytes.with_capacity(24)
+    if negative { out.push_byte('-') }
+    let count = (last - first).to_i64()
+    if point <= 0 {
+        out.push_str("0.")
+        push_zeros(mut out, -point)
+        out.push_bytes(d[first..last])
+    } else if point >= count {
+        out.push_bytes(d[first..last])
+        push_zeros(mut out, point - count)
+    } else {
+        let split = first + point.to_u64()
+        out.push_bytes(d[first..split])
+        out.push_byte('.')
+        out.push_bytes(d[split..last])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_zeros(mut out: std.bytes.Bytes, count: i64) {
+    for i in 0..count.to_u64() { out.push_byte('0') }
+}

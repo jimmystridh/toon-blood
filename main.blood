@@ -1,0 +1,56 @@
+/// `toon`: converts JSON to TOON, and back with `--decode`.
+namespace toon
+
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(short: "d", help: "decode TOON to JSON (default: encode JSON to TOON)")
+    decode: bool
+    @cli.Command(default: "comma", value_name: "NAME", help: "array delimiter when encoding: comma, tab or pipe")
+    delimiter: str
+    @cli.Command(help: "accept bad indentation and blank lines when decoding")
+    no_strict: bool
+    @cli.Command(help: "indent the decoded JSON")
+    pretty: bool
+    @cli.Command(positional: true, value_name: "FILE", help: "input file (default: stdin)")
+    input: Option<str>
+}
+
+priv struct Failure { message: str }
+
+priv fn parse_delimiter(name: str) -> Delimiter fails { Failure } {
+    if name == "comma" { .Comma }
+    else if name == "tab" { .Tab }
+    else if name == "pipe" { .Pipe }
+    else { fail Failure { message: "unknown delimiter '$name': use comma, tab or pipe" } }
+}
+
+priv fn convert(text: str, args: Args) -> str fails { Failure } {
+    try {
+        if args.decode {
+            let value = decode(text, DecodeOptions { strict: !args.no_strict })?
+            if args.pretty { std.json.encode_pretty(value) } else { std.json.encode(value) }
+        } else {
+            encode(parse_json(text)?, EncodeOptions { delimiter: parse_delimiter(args.delimiter)? })?
+        }
+    } catch {
+        Syntax { line, message } => fail Failure { message: "syntax at line $line: $message" }
+        std.json.Bad { at, .. } => fail Failure { message: "invalid JSON at byte $at" }
+        NumberRange { text: number } => fail Failure { message: "number out of range: $number" }
+        _ => ?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse<Args>(std.os.args())?
+        let out = convert(std.sys.Fs.read_text(args.input ?? "/dev/stdin")?, args)?
+        out.push("\n")
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        Failure { message } => { std.sys.Stdio.eprintln("toon: $message"); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("toon: $path: $kind"); 1 }
+        std.Malformed { at } => { std.sys.Stdio.eprintln("toon: input is not UTF-8 at byte $at"); 1 }
+        usage => cli.report(usage)
+    }
+}

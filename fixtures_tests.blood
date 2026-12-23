@@ -1,0 +1,140 @@
+/// Runs the TOON specification's own test cases (`fixtures/`, copied from github.com/toon-format/spec).
+namespace toon
+
+priv struct Case { name: str, input: std.json.Value, expected: std.json.Value, should_error: bool, options: std.json.Value }
+
+priv fn load_cases(path: str) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let file = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+    let cases: Vec<Case> = []
+    if file.get_view("tests") is .Some(std.json.Value.List { items }) {
+        for i in 0..items.len() {
+            let t = items.get(i)
+            cases.push(Case {
+                name: text_at(t, "name"),
+                input: t.get("input") ?? .Null,
+                expected: t.get("expected") ?? .Null,
+                should_error: (t.get("shouldError") ?? .Null) is .Bool { value: true },
+                options: t.get("options") ?? .Null,
+            })
+        }
+    }
+    cases
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str { (v.get(key) ?? .Null).as_str() ?? "" }
+
+priv fn number_at(v: std.json.Value, key: str) -> Option<u64> { (v.get(key) ?? .Null).as_u64() }
+
+priv fn encode_options(o: std.json.Value) -> EncodeOptions {
+    let delimiter = text_at(o, "delimiter")
+    EncodeOptions {
+        delimiter: if delimiter == "\t" { .Tab } else if delimiter == "|" { .Pipe } else { .Comma },
+        indent: number_at(o, "indent") ?? 2,
+        fold_keys: text_at(o, "keyFolding") == "safe",
+        fold_depth: number_at(o, "flattenDepth") ?? std.u64.MAX,
+    }
+}
+
+priv fn decode_options(o: std.json.Value) -> DecodeOptions {
+    DecodeOptions {
+        strict: !((o.get("strict") ?? .Null) is .Bool { value: false }),
+        indent: number_at(o, "indent") ?? 2,
+        expand_paths: text_at(o, "expandPaths") == "safe",
+    }
+}
+
+/// JSON text with every number in canonical form, so `1.0` and `1` compare equal.
+priv fn comparable(v: std.json.Value) -> str {
+    match v {
+        .Number { value } => canonical_number(value.text) ?? value.text.clone()
+        .List { items } => {
+            let out = "["
+            for i in 0..items.len() { out.push("${comparable(items.get(i))},") }
+            out.push("]")
+            out
+        }
+        .Object { keys, values } => {
+            let out = "{"
+            for i in 0..keys.len() { out.push("${std.json.encode(keys.get(i))}:${comparable(values.get(i))},") }
+            out.push("}")
+            out
+        }
+        _ => std.json.encode(v)
+    }
+}
+
+/// The names of the cases in `path` that do not hold, each with what came out instead.
+priv fn decode_failures(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let failures = ""
+    for c in load_cases(path)? {
+        let want = if c.should_error { "error" } else { comparable(c.expected) }
+        let got = try { comparable(decode(c.input.as_str() ?? "", decode_options(c.options))?) } catch { Syntax { .. } => "error" }
+        if got != want { failures.push("\n${c.name}: want $want, got $got") }
+    }
+    failures
+}
+
+priv fn encode_failures(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let failures = ""
+    for c in load_cases(path)? {
+        let want = if c.should_error { "error" } else { c.expected.as_str() ?? "" }
+        let got = try { encode(c.input, encode_options(c.options))? } catch { NumberRange { .. } => "error" }
+        if got != want { failures.push("\n${c.name}: want\n$want\ngot\n$got") }
+    }
+    failures
+}
+
+test "every fixture file is read" {
+    provide { std.sys.SystemFs } {
+        let decode_cases: u64 = 0
+        for e in std.sys.Fs.list("fixtures/decode")? { decode_cases += load_cases("fixtures/decode/${e.name}")?.len() }
+        let encode_cases: u64 = 0
+        for e in std.sys.Fs.list("fixtures/encode")? { encode_cases += load_cases("fixtures/encode/${e.name}")?.len() }
+        assert decode_cases == 208
+        assert encode_cases == 150
+    }
+}
+
+test "spec: decode arrays-nested" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/arrays-nested.json")? == "" } }
+
+test "spec: decode arrays-primitive" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/arrays-primitive.json")? == "" } }
+
+test "spec: decode arrays-tabular" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/arrays-tabular.json")? == "" } }
+
+test "spec: decode blank-lines" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/blank-lines.json")? == "" } }
+
+test "spec: decode delimiters" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/delimiters.json")? == "" } }
+
+test "spec: decode indentation-errors" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/indentation-errors.json")? == "" } }
+
+test "spec: decode numbers" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/numbers.json")? == "" } }
+
+test "spec: decode objects" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/objects.json")? == "" } }
+
+test "spec: decode path-expansion" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/path-expansion.json")? == "" } }
+
+test "spec: decode primitives" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/primitives.json")? == "" } }
+
+test "spec: decode root-form" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/root-form.json")? == "" } }
+
+test "spec: decode validation-errors" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/validation-errors.json")? == "" } }
+
+test "spec: decode whitespace" { provide { std.sys.SystemFs } { assert decode_failures("fixtures/decode/whitespace.json")? == "" } }
+
+test "spec: encode arrays-nested" { provide { std.sys.SystemFs } { assert encode_failures("fixtures/encode/arrays-nested.json")? == "" } }
+
+test "spec: encode arrays-objects" { provide { std.sys.SystemFs } { assert encode_failures("fixtures/encode/arrays-objects.json")? == "" } }
+
+test "spec: encode arrays-primitive" { provide { std.sys.SystemFs } { assert encode_failures("fixtures/encode/arrays-primitive.json")? == "" } }
+
+test "spec: encode arrays-tabular" { provide { std.sys.SystemFs } { assert encode_failures("fixtures/encode/arrays-tabular.json")? == "" } }
+
+test "spec: encode delimiters" { provide { std.sys.SystemFs } { assert encode_failures("fixtures/encode/delimiters.json")? == "" } }
+
+test "spec: encode key-folding" { provide { std.sys.SystemFs } { assert encode_failures("fixtures/encode/key-folding.json")? == "" } }
+
+test "spec: encode objects" { provide { std.sys.SystemFs } { assert encode_failures("fixtures/encode/objects.json")? == "" } }
+
+test "spec: encode primitives" { provide { std.sys.SystemFs } { assert encode_failures("fixtures/encode/primitives.json")? == "" } }
+
+test "spec: encode whitespace" { provide { std.sys.SystemFs } { assert encode_failures("fixtures/encode/whitespace.json")? == "" } }

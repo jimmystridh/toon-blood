@@ -1,0 +1,30 @@
+namespace toon
+
+@derive(Copy, Eq)
+pub enum Delimiter { Comma, Tab, Pipe }
+
+pub fn Delimiter.byte(d: Delimiter) -> u8 {
+    match d {
+        .Comma => ',',
+        .Tab => '\t',
+        .Pipe => '|',
+    }
+}
+
+@derive(Copy)
+pub struct EncodeOptions {
+    pub delimiter: Delimiter = .Comma
+    pub indent: u64 = 2
+    /// Folds chains of single-key objects into dotted keys.
+    pub fold_keys: bool = false
+    /// The most segments a folded key may have.
+    pub fold_depth: u64 = std.u64.MAX
+}
+
+@derive(Copy)
+pub struct DecodeOptions {
+    pub strict: bool = true
+    pub indent: u64 = 2
+    /// Expands dotted keys into nested objects.
+    pub expand_paths: bool = false
+}

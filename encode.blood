@@ -1,0 +1,297 @@
+/// Encodes JSON values as TOON.
+namespace toon
+
+priv struct Writer { out: std.bytes.Bytes, delimiter: u8, step: u64 }
+
+pub fn encode(value: std.json.Value, options: EncodeOptions = EncodeOptions {}) -> str fails { NumberRange } {
+    let w = Writer {
+        out: std.bytes.Bytes.with_capacity(256),
+        delimiter: options.delimiter.byte(),
+        step: options.indent,
+    }
+    match value {
+        .Object { keys, values } => w.fields(keys, values, 0, 0, Folding.start(options))?
+        .List { items } => w.array(items, w.step, Folding.start(options))?
+        _ => w.scalar(value)?
+    }
+    w.out.to_str() ?? ""
+}
+
+/// How far key folding may still go in this part of the document.
+@derive(Copy)
+priv struct Folding { on: bool, max_segments: u64 }
+
+priv fn Folding.start(options: EncodeOptions) -> Folding {
+    Folding { on: options.fold_keys && options.fold_depth >= 2, max_segments: options.fold_depth }
+}
+
+priv const NO_FOLDING: Folding = Folding { on: false, max_segments: 0 }
+
+/// Starts a line, except for the very first one: a document has no trailing newline.
+priv fn Writer.line(mut w: Writer, indent: u64) {
+    if !w.out.is_empty() { w.out.push_byte('\n') }
+    let left = indent
+    while left >= SPACES.len() {
+        w.out.push_str(SPACES)
+        left -= SPACES.len()
+    }
+    w.out.push_str(SPACES[..left])
+}
+
+priv const SPACES: str = "                                "
+
+/// Writes `keys[from..]`, one field per line at `indent`.
+priv fn Writer.fields(
+    mut w: Writer, keys: buf<str>, values: buf<std.json.Value>, from: u64, indent: u64, folding: Folding,
+) fails { NumberRange } {
+    for i in from..keys.len() {
+        w.line(indent)
+        w.field(keys, values, i, indent + w.step, folding)?
+    }
+}
+
+/// Writes field `i` from the current position; its children go at `child_indent`.
+priv fn Writer.field(
+    mut w: Writer, keys: buf<str>, values: buf<std.json.Value>, i: u64, child_indent: u64, folding: Folding,
+) fails { NumberRange } {
+    let key = keys.get(i)
+    let below = folding
+    if folding.on && values.get(i) is .Object { .. } {
+        let path: str = ""
+        let segments = fold_path(key, values.get(i), folding.max_segments, mut path)
+        if segments >= 2 {
+            if !contains_key(keys, path) {
+                w.out.push_str(path)
+                w.member(descend(values.get(i), segments - 1), child_indent, NO_FOLDING)?
+                return
+            }
+            below = NO_FOLDING
+        }
+    }
+    w.key(key)
+    w.member(values.get(i), child_indent, below)?
+}
+
+/// Writes what follows a key: `: value`, a nested object or an array.
+priv fn Writer.member(mut w: Writer, value: std.json.Value, child_indent: u64, folding: Folding) fails { NumberRange } {
+    match value {
+        .List { items } => w.array(items, child_indent, folding)?
+        .Object { keys, values } => {
+            w.out.push_byte(':')
+            w.fields(keys, values, 0, child_indent, folding)?
+        }
+        _ => {
+            w.out.push_str(": ")
+            w.scalar(value)?
+        }
+    }
+}
+
+priv fn Writer.array(mut w: Writer, items: buf<std.json.Value>, child_indent: u64, folding: Folding) fails { NumberRange } {
+    w.count(items.len())
+    if is_table(items) && items.get(0) is .Object { keys, .. } {
+        w.table(items, keys, child_indent)?
+        return
+    }
+    w.out.push_byte(':')
+    w.elements(items, child_indent, folding)?
+}
+
+/// Writes the elements of an array that is not a table: on this line, or one item per line.
+priv fn Writer.elements(mut w: Writer, items: buf<std.json.Value>, child_indent: u64, folding: Folding) fails { NumberRange } {
+    if items.len() == 0 { return }
+    if !all_scalar(items) {
+        for i in 0..items.len() {
+            w.line(child_indent)
+            w.item(items.get(i), child_indent, folding)?
+        }
+        return
+    }
+    w.out.push_byte(' ')
+    for i in 0..items.len() {
+        if i > 0 { w.out.push_byte(w.delimiter) }
+        w.scalar(items.get(i))?
+    }
+}
+
+priv fn Writer.count(mut w: Writer, n: u64) {
+    w.out.push_byte('[')
+    w.out.push_u64(n)
+    if w.delimiter != ',' { w.out.push_byte(w.delimiter) }
+    w.out.push_byte(']')
+}
+
+priv fn Writer.table(mut w: Writer, rows: buf<std.json.Value>, columns: buf<str>, indent: u64) fails { NumberRange } {
+    w.out.push_byte('{')
+    for c in 0..columns.len() {
+        if c > 0 { w.out.push_byte(w.delimiter) }
+        w.key(columns.get(c))
+    }
+    w.out.push_str("}:")
+    for r in 0..rows.len() {
+        w.line(indent)
+        if rows.get(r) is .Object { keys, values } {
+            for c in 0..columns.len() {
+                if c > 0 { w.out.push_byte(w.delimiter) }
+                w.scalar(values.get(column_index(keys, columns.get(c), c) ?? c))?
+            }
+        }
+    }
+}
+
+priv fn Writer.item(mut w: Writer, value: std.json.Value, indent: u64, folding: Folding) fails { NumberRange } {
+    w.out.push_byte('-')
+    match value {
+        .Object { keys, values } => {
+            if keys.len() == 0 { return }
+            w.out.push_byte(' ')
+            w.field(keys, values, 0, indent + 2 * w.step, folding)?
+            w.fields(keys, values, 1, indent + w.step, folding)?
+        }
+        .List { items } => {
+            w.out.push_byte(' ')
+            w.count(items.len())
+            w.out.push_byte(':')
+            w.elements(items, indent + w.step, folding)?
+        }
+        _ => {
+            w.out.push_byte(' ')
+            w.scalar(value)?
+        }
+    }
+}
+
+priv fn Writer.scalar(mut w: Writer, value: std.json.Value) fails { NumberRange } {
+    match value {
+        .Null => w.out.push_str("null")
+        .Bool { value: b } => w.out.push_str(if b { "true" } else { "false" })
+        .Number { value: n } => {
+            if n.text != "-0" && fits_integer(n.text) { w.out.push_str(n.text) } else { w.out.push_str(canonical_number(n.text)?) }
+        }
+        .Str { value: s } => if needs_quotes(s, w.delimiter) { push_quoted(mut w.out, s) } else { w.out.push_str(s) }
+        .List { .. } | .Object { .. } => {}
+    }
+}
+
+priv fn Writer.key(mut w: Writer, key: str) {
+    if is_bare_key(key) { w.out.push_str(key) } else { push_quoted(mut w.out, key) }
+}
+
+priv fn needs_quotes(text: str, delimiter: u8) -> bool {
+    let t: [u8] = text
+    if t.len() == 0 || t[0] == '-' || t[0] == ' ' || t[t.len() - 1] == ' ' { return true }
+    for b in t {
+        if b < 32 || b == 127 || b == delimiter || is_structural(b) { return true }
+    }
+    text == "true" || text == "false" || text == "null" || looks_numeric(text)
+}
+
+priv fn is_structural(b: u8) -> bool {
+    b == ':' || b == '"' || b == '\\' || b == '[' || b == ']' || b == '{' || b == '}'
+}
+
+/// Whether `text` reads as a number somewhere, such as `05`, `.5`, `+1` or `nan`.
+priv fn looks_numeric(text: str) -> bool {
+    let trimmed = text.trim_view()
+    let t: [u8] = trimmed
+    if t.len() == 0 || !may_start_number(t[0]) { return false }
+    try { std.num.parse_f64(trimmed)?; true } catch { std.Malformed { .. } => false }
+}
+
+/// Digits, signs, a point, or the start of `inf` and `nan` in any case.
+priv fn may_start_number(b: u8) -> bool {
+    std.text.is_ascii_digit(b) || b == '+' || b == '-' || b == '.' || b == 'i' || b == 'I' || b == 'n' || b == 'N'
+}
+
+priv fn push_quoted(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    let t: [u8] = text
+    let from: u64 = 0
+    for i in 0..t.len() {
+        let b = t[i]
+        if b >= 32 && b != '"' && b != '\\' && b != 127 { continue }
+        out.push_bytes(t[from..i])
+        from = i + 1
+        if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else {
+            out.push_str("\\u")
+            out.push_hex(b.to_u64(), 4, .Upper)
+        }
+    }
+    out.push_bytes(t[from..])
+    out.push_byte('"')
+}
+
+priv fn is_scalar(value: std.json.Value) -> bool { !(value is .List { .. } | .Object { .. }) }
+
+priv fn all_scalar(items: buf<std.json.Value>) -> bool {
+    for i in 0..items.len() {
+        if !is_scalar(items.get(i)) { return false }
+    }
+    true
+}
+
+/// Whether every item is an object with the first item's keys, in any order, and only scalars.
+priv fn is_table(items: buf<std.json.Value>) -> bool {
+    items.len() > 0 && match items.get(0) {
+        .Object { keys, .. } => keys.len() > 0 && all_fit(items, keys)
+        _ => false
+    }
+}
+
+priv fn all_fit(items: buf<std.json.Value>, columns: buf<str>) -> bool {
+    for i in 0..items.len() {
+        if !fits(items.get(i), columns) { return false }
+    }
+    true
+}
+
+priv fn fits(row: std.json.Value, columns: buf<str>) -> bool {
+    match row {
+        .Object { keys, values } => keys.len() == columns.len() && all_scalar(values) && has_every_key(keys, columns)
+        _ => false
+    }
+}
+
+priv fn has_every_key(keys: buf<str>, columns: buf<str>) -> bool {
+    for c in 0..columns.len() {
+        if column_index(keys, columns.get(c), c) is .None { return false }
+    }
+    true
+}
+
+/// Finds `key`, trying `guess` first because rows usually share one key order.
+priv fn column_index(keys: buf<str>, key: str, guess: u64) -> Option<u64> {
+    if guess < keys.len() && keys.get(guess) == key { return .Some(guess) }
+    for i in 0..keys.len() {
+        if keys.get(i) == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn contains_key(keys: buf<str>, key: str) -> bool { column_index(keys, key, 0) is .Some(_) }
+
+/// Appends the dotted path from `key` down a chain of single-key objects and gives its segment count.
+priv fn fold_path(key: str, value: std.json.Value, max_segments: u64, mut path: str) -> u64 {
+    if !is_segment(key) { return 0 }
+    path.push(key)
+    if max_segments > 1 && value is .Object { keys, values } && keys.len() == 1 {
+        let rest = {
+            path.push(".")
+            fold_path(keys.get(0), values.get(0), max_segments - 1, mut path)
+        }
+        return if rest == 0 { 0 } else { rest + 1 }
+    }
+    1
+}
+
+/// The value `levels` single-key objects below `value`.
+priv fn descend(value: std.json.Value, levels: u64) -> view std.json.Value {
+    if levels > 0 && value is .Object { values, .. } { return descend(values.get(0), levels - 1) }
+    value
+}
