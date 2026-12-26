@@ -3,5 +3,5 @@ Package {
     name: "toon"
     version: "0.1.0"
     entry: "toon.main"
-    toolchain: "0.0.23"
+    toolchain: "0.0.24"
 }
