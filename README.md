@@ -1,6 +1,6 @@
 # toon (Blood)
 
-A port of [toon-rs](https://github.com/jimmystridh/toon-rs) to [Blood](https://github.com/anomalyco/blood) 0.0.28: TOON v3.0 encoder, decoder and CLI.
+A port of [toon-rs](https://github.com/jimmystridh/toon-rs) to [Blood](https://github.com/anomalyco/blood) 0.0.30: TOON v3.0 encoder, decoder and CLI.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
